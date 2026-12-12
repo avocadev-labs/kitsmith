@@ -78,6 +78,16 @@ pub struct KitsState {
     pub traced_slot: Option<u8>,
     /// Hides the sample-slot rail when no track inspector is open.
     pub rail_hidden: bool,
+    /// The in-progress kit edits ("Edit kit" mode). `None` = read-only.
+    pub edit_draft: Option<crate::model::edit::KitEditDraft>,
+    /// The save-plan preview modal for the current draft.
+    pub save_modal_open: bool,
+    /// The confirm dialog for discarding a non-empty draft.
+    pub discard_confirm_open: bool,
+    /// A draft whose save plan is executing; applied to the local model when
+    /// the plan's read-back verification succeeds, restored to the editor
+    /// when it fails.
+    pub pending_save: Option<crate::model::edit::KitEditDraft>,
 }
 
 /// All per-frame-persistent UI state, separate from device/model state.
@@ -112,8 +122,23 @@ pub struct UiState {
     /// Pad waiting for a +Drive sample: `(kit_index, track)`. Set from the
     /// pad's context menu; consumed after the loaded sample is assigned.
     pub pending_pad_assign: Option<(usize, usize)>,
+    /// Sync-would-discard-edits confirmation: the number of unsaved edits.
+    pub sync_confirm: Option<usize>,
     /// Sidebar "Rearrange" mode: shows empty slots and enables project drag.
     pub rearrange: bool,
+    /// +Drive rename modal: the entry being renamed + the draft name.
+    pub drive_rename: Option<crate::gui::drive_modals::DriveTarget>,
+    pub drive_rename_draft: String,
+    /// +Drive move modal: the entry being moved + the destination draft.
+    pub drive_move: Option<crate::gui::drive_modals::DriveTarget>,
+    pub drive_move_dest: String,
+    /// +Drive new-folder modal (creates inside `drive_path`).
+    pub drive_new_folder_open: bool,
+    pub drive_new_folder_draft: String,
+    /// +Drive delete modal (entry + reference scan + typed confirmation).
+    pub drive_delete: Option<crate::gui::drive_modals::DriveDeleteModal>,
+    /// Refresh to apply when the launched +Drive plan reports success.
+    pub pending_drive: Option<crate::gui::drive_modals::DriveRefresh>,
 }
 
 /// When the last sync finished and how complete it was.
@@ -203,6 +228,23 @@ impl KitsmithApp {
 
     pub(crate) fn toast(&mut self, text: String) {
         self.toasts.push((text, Instant::now()));
+    }
+
+    /// Drops any open kit-edit draft, telling the user when real work is
+    /// lost — a draft must never vanish silently (PRD P8).
+    fn discard_kit_draft(&mut self, reason: &str) {
+        let had_edits = self
+            .ui_state
+            .kits
+            .edit_draft
+            .as_ref()
+            .is_some_and(|d| !d.is_empty());
+        self.ui_state.kits.edit_draft = None;
+        self.ui_state.kits.save_modal_open = false;
+        self.ui_state.kits.discard_confirm_open = false;
+        if had_edits {
+            self.toast(reason.to_owned());
+        }
     }
 
     /// Persists the local metadata store, reporting failure as a toast.
@@ -373,15 +415,20 @@ impl KitsmithApp {
             // A sync re-reads whatever project the hardware has loaded now,
             // which may not be the one the session backup covers.
             self.execute.invalidate_backup();
+            // The model under an open kit-edit draft just changed; stale
+            // "current" values would make the draft lie. Start over.
+            self.discard_kit_draft("Kit edits discarded — device state was re-read");
         }
 
         // A reconnect (or a different Rytm) invalidates the session backup for
         // the same reason: the active project may have changed while we were
-        // not looking.
+        // not looking. An open kit-edit draft was confirmed against a device
+        // state that may no longer exist — it goes too.
         let in_port = self.connected_in_port();
         if in_port != self.seen_in_port {
             self.seen_in_port = in_port;
             self.execute.invalidate_backup();
+            self.discard_kit_draft("Kit edits discarded — the device connection changed");
         }
 
         // Files dropped anywhere on the window enter the import queue.
@@ -629,6 +676,7 @@ impl eframe::App for KitsmithApp {
             });
 
         project_modals::show(self, &ctx);
+        crate::gui::drive_modals::show(self, &ctx);
 
         // Plan preview / execution modal, if a drag landed.
         let in_port = self.connected_in_port();
@@ -636,13 +684,93 @@ impl eframe::App for KitsmithApp {
             .execute
             .show(&ctx, in_port.as_deref(), self.model.as_ref())
         {
+            let mut drive_outcome = None;
+            if let Some(refresh) = self.ui_state.pending_drive.take() {
+                // Even a stopped plan may have changed the device (a write
+                // that landed but failed verification) — re-fetch either way
+                // so the browser never renders a pre-write listing as truth.
+                for dir in &refresh.invalidate {
+                    self.drive.invalidate(dir);
+                }
+                if report.succeeded() {
+                    // A moved/renamed file keeps its content hash, so the
+                    // loaded slot keeps resolving — mirror the new path.
+                    // Compare case-insensitively: hash lookups (0x23) have
+                    // returned lowercase paths while listings keep case.
+                    if let (Some((old, new)), Some(model)) = (&refresh.path_patch, &mut self.model)
+                    {
+                        for sample in model
+                            .samples
+                            .iter_mut()
+                            .filter(|s| s.path.eq_ignore_ascii_case(old))
+                        {
+                            sample.path = new.clone();
+                            sample.name = new.rsplit('/').next().unwrap_or(new.as_str()).to_owned();
+                        }
+                        if let Err(e) = cache::save(model) {
+                            self.toast(format!("cache write failed: {e}"));
+                        }
+                    }
+                    drive_outcome = Some(refresh.outcome);
+                }
+            }
             let (kind, title) = if report.succeeded() {
-                (ActivityKind::Success, "Plan completed".to_owned())
+                (
+                    ActivityKind::Success,
+                    drive_outcome
+                        .clone()
+                        .unwrap_or_else(|| "Plan completed".to_owned()),
+                )
             } else {
                 (ActivityKind::Error, "Plan stopped".to_owned())
             };
             let detail = report.completed.join("\n");
             self.log_activity(kind, title, Some(detail));
+            if let Some(outcome) = drive_outcome {
+                self.toast(format!("{outcome} — verified"));
+            }
+            if let Some(draft) = self.ui_state.kits.pending_save.take() {
+                let kit_label = self
+                    .model
+                    .as_ref()
+                    .and_then(|m| m.kits.get(draft.kit_index))
+                    .map_or_else(
+                        || format!("Kit {:02}", draft.kit_index + 1),
+                        |k| {
+                            crate::model::names::kit_display_name(&k.name, k.index)
+                                .text()
+                                .to_owned()
+                        },
+                    );
+                if report.succeeded() {
+                    // The read-back verified these values on the device;
+                    // mirror them locally instead of forcing a re-sync.
+                    if let Some(model) = &mut self.model {
+                        crate::gui::kit_editor::apply_draft_to_model(model, &draft);
+                        if let Err(e) = cache::save(model) {
+                            self.toast(format!("cache write failed: {e}"));
+                        }
+                    }
+                    self.toast(format!("{kit_label} saved and verified"));
+                } else if self.ui_state.kits.edit_draft.is_none() {
+                    // The write did not complete — hand the edits back to
+                    // the editor so nothing the user typed is lost. (The
+                    // write may still have landed before verification
+                    // failed, so the dashboard can trail the device.)
+                    self.ui_state.kits.edit_draft = Some(draft);
+                    self.toast(format!(
+                        "Save failed — your edits are back in the kit editor. \
+                         Re-sync to see {kit_label}'s actual device state."
+                    ));
+                } else {
+                    // A newer draft exists; never silently overwrite it.
+                    self.toast(format!(
+                        "Save of {kit_label} failed; its edits were dropped in \
+                         favor of the draft you started since. Re-sync to see \
+                         the device's actual state."
+                    ));
+                }
+            }
         }
 
         self.show_toasts(&ctx);
