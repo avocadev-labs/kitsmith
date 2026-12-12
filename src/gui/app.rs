@@ -85,9 +85,26 @@ pub struct KitsState {
     /// The confirm dialog for discarding a non-empty draft.
     pub discard_confirm_open: bool,
     /// A draft whose save plan is executing; applied to the local model when
-    /// the plan's read-back verification succeeds, restored to the editor
-    /// when it fails.
-    pub pending_save: Option<crate::model::edit::KitEditDraft>,
+    /// the plan's read-back verification succeeds. The origin decides the
+    /// failure handling: editor saves are restored to the editor, quick
+    /// renames just report (the user never opened the editor).
+    pub pending_save: Option<(crate::model::edit::KitEditDraft, SaveOrigin)>,
+}
+
+/// Where a pending kit save came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveOrigin {
+    Editor,
+    QuickRename,
+}
+
+/// What the quick-rename modal is renaming (pure UI intent, active project
+/// only — snapshots are read-only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KitRenameTarget {
+    Kit(usize),
+    Sound { kit: usize, track: usize },
+    PoolSound(u8),
 }
 
 /// All per-frame-persistent UI state, separate from device/model state.
@@ -114,6 +131,24 @@ pub struct UiState {
     pub rename_draft: String,
     /// Copy-project modal: (source slot, chosen destination slot).
     pub copy_modal: Option<(u32, u32)>,
+    /// Move-project modal: (source slot, chosen destination slot).
+    pub move_modal: Option<(u32, u32)>,
+    /// Swap-projects modal: (slot A, chosen slot B).
+    pub swap_modal: Option<(u32, u32)>,
+    /// Clear-slot modal: the slot + the typed slot-number confirmation.
+    pub clear_modal_slot: Option<u32>,
+    pub clear_confirm_draft: String,
+    /// Restore-from-backup modal: the (empty) slot to re-upload into.
+    pub restore_modal_slot: Option<u32>,
+    /// Quick-rename modal for a kit, track Sound or pool Sound + the draft.
+    pub kit_rename: Option<KitRenameTarget>,
+    pub kit_rename_draft: String,
+    /// A launched pool-Sound rename awaiting its plan report: (slot, name).
+    pub pending_pool_rename: Option<(u8, String)>,
+    /// Attestation checkbox shared by the slot-op modals ("the project in
+    /// this slot is not currently loaded on the device") — the active slot
+    /// is unreadable, so the user's word is the only possible guard.
+    pub slot_op_ack: bool,
     /// Load-sample modal: the +Drive path + the chosen project slot.
     pub load_sample_modal: Option<String>,
     pub load_sample_slot: u8,
@@ -512,7 +547,13 @@ impl KitsmithApp {
                 }
                 Err(e) => {
                     self.toast(format!("Operation failed: {e}"));
-                    self.log_activity(ActivityKind::Error, format!("Operation failed: {e}"), None);
+                    // Short headline; the full explanation goes to the
+                    // Activity entry's detail where it can be re-read.
+                    self.log_activity(
+                        ActivityKind::Error,
+                        "Device operation failed".to_owned(),
+                        Some(e),
+                    );
                 }
             }
         }
@@ -549,6 +590,79 @@ impl KitsmithApp {
                 self.manifest = cache::load_project_manifest(&cache::default_dir());
                 self.raw_snapshots.remove(&dst);
                 self.raw_models.remove(&dst);
+            }
+            FileOpOutcome::Moved { src, dst, name } => {
+                if let Some(model) = self.model.as_mut() {
+                    model.projects.retain(|p| p.id != src && p.id != dst);
+                    model
+                        .projects
+                        .push(crate::model::ProjectInfo { id: dst, name });
+                    model.projects.sort_by_key(|p| p.id);
+                    let _ = cache::save(model);
+                }
+                self.local_meta.move_project_alias(src, dst);
+                self.save_local_meta();
+                self.manifest = cache::load_project_manifest(&cache::default_dir());
+                self.raw_snapshots.remove(&src);
+                self.raw_snapshots.remove(&dst);
+                self.raw_models.remove(&src);
+                self.raw_models.remove(&dst);
+                // The selected noun is the project, not the slot number —
+                // the selection follows it.
+                if self.ui_state.project == ProjectSelection::Slot(src) {
+                    self.ui_state.project = ProjectSelection::Slot(dst);
+                }
+            }
+            FileOpOutcome::Swapped { a, b } => {
+                if let Some(model) = self.model.as_mut() {
+                    for p in model.projects.iter_mut() {
+                        if p.id == a {
+                            p.id = b;
+                        } else if p.id == b {
+                            p.id = a;
+                        }
+                    }
+                    model.projects.sort_by_key(|p| p.id);
+                    let _ = cache::save(model);
+                }
+                self.local_meta.swap_project_aliases(a, b);
+                self.save_local_meta();
+                self.manifest = cache::load_project_manifest(&cache::default_dir());
+                for slot in [a, b] {
+                    self.raw_snapshots.remove(&slot);
+                    self.raw_models.remove(&slot);
+                }
+                if self.ui_state.project == ProjectSelection::Slot(a) {
+                    self.ui_state.project = ProjectSelection::Slot(b);
+                } else if self.ui_state.project == ProjectSelection::Slot(b) {
+                    self.ui_state.project = ProjectSelection::Slot(a);
+                }
+            }
+            FileOpOutcome::Cleared { slot } => {
+                if let Some(model) = self.model.as_mut() {
+                    model.projects.retain(|p| p.id != slot);
+                    let _ = cache::save(model);
+                }
+                self.manifest = cache::load_project_manifest(&cache::default_dir());
+                self.raw_snapshots.remove(&slot);
+                self.raw_models.remove(&slot);
+                // The selected project no longer exists on the device.
+                if self.ui_state.project == ProjectSelection::Slot(slot) {
+                    self.ui_state.project = ProjectSelection::Active;
+                }
+            }
+            FileOpOutcome::Restored { slot, name } => {
+                if let Some(model) = self.model.as_mut() {
+                    model.projects.retain(|p| p.id != slot);
+                    model
+                        .projects
+                        .push(crate::model::ProjectInfo { id: slot, name });
+                    model.projects.sort_by_key(|p| p.id);
+                    let _ = cache::save(model);
+                }
+                self.manifest = cache::load_project_manifest(&cache::default_dir());
+                self.raw_snapshots.remove(&slot);
+                self.raw_models.remove(&slot);
             }
             FileOpOutcome::SampleLoaded(info) => {
                 let slot = info.slot;
@@ -625,6 +739,31 @@ impl KitsmithApp {
         }
     }
 
+    /// The kit's current display name (post-model-update where applicable).
+    pub(crate) fn kit_label(&self, kit_index: usize) -> String {
+        self.model
+            .as_ref()
+            .and_then(|m| m.kits.get(kit_index))
+            .map_or_else(
+                || format!("Kit {:02}", kit_index + 1),
+                |k| {
+                    crate::model::names::kit_display_name(&k.name, k.index)
+                        .text()
+                        .to_owned()
+                },
+            )
+    }
+
+    /// True while ANY controller is talking to the device — file ops, an
+    /// ops plan, the backup indexer, or a sync. The port carries one serial
+    /// conversation; nothing may start while another is running.
+    pub(crate) fn device_busy(&self) -> bool {
+        self.fileops.is_running()
+            || self.execute.is_busy()
+            || self.backup.is_running()
+            || self.sync.is_running()
+    }
+
     pub(crate) fn connected_in_port(&self) -> Option<String> {
         match &self.watcher.snapshot().device {
             DeviceState::Connected(info) => Some(info.port_name.clone()),
@@ -677,6 +816,7 @@ impl eframe::App for KitsmithApp {
 
         project_modals::show(self, &ctx);
         crate::gui::drive_modals::show(self, &ctx);
+        crate::gui::kit_modals::show(self, &ctx);
 
         // Plan preview / execution modal, if a drag landed.
         let in_port = self.connected_in_port();
@@ -729,19 +869,35 @@ impl eframe::App for KitsmithApp {
             if let Some(outcome) = drive_outcome {
                 self.toast(format!("{outcome} — verified"));
             }
-            if let Some(draft) = self.ui_state.kits.pending_save.take() {
-                let kit_label = self
-                    .model
-                    .as_ref()
-                    .and_then(|m| m.kits.get(draft.kit_index))
-                    .map_or_else(
-                        || format!("Kit {:02}", draft.kit_index + 1),
-                        |k| {
-                            crate::model::names::kit_display_name(&k.name, k.index)
-                                .text()
-                                .to_owned()
-                        },
-                    );
+            if let Some((slot, name)) = self.ui_state.pending_pool_rename.take() {
+                if report.succeeded() {
+                    // The read-back verified the name on the device; mirror it.
+                    if let Some(sound) = self
+                        .model
+                        .as_mut()
+                        .and_then(|m| m.pool_sounds.get_mut(usize::from(slot)))
+                    {
+                        sound.name = name.clone();
+                    }
+                    if let Some(model) = &self.model {
+                        if let Err(e) = cache::save(model) {
+                            self.toast(format!("cache write failed: {e}"));
+                        }
+                    }
+                    self.toast(format!(
+                        "Pool sound {:03} renamed to {name} — verified",
+                        slot + 1
+                    ));
+                } else {
+                    self.toast(format!(
+                        "Rename of pool sound {:03} failed — nothing was changed \
+                         locally. Re-sync the pool before retrying (see the \
+                         Stopped dialog for what the device reported).",
+                        slot + 1
+                    ));
+                }
+            }
+            if let Some((draft, origin)) = self.ui_state.kits.pending_save.take() {
                 if report.succeeded() {
                     // The read-back verified these values on the device;
                     // mirror them locally instead of forcing a re-sync.
@@ -751,24 +907,52 @@ impl eframe::App for KitsmithApp {
                             self.toast(format!("cache write failed: {e}"));
                         }
                     }
-                    self.toast(format!("{kit_label} saved and verified"));
-                } else if self.ui_state.kits.edit_draft.is_none() {
-                    // The write did not complete — hand the edits back to
-                    // the editor so nothing the user typed is lost. (The
-                    // write may still have landed before verification
-                    // failed, so the dashboard can trail the device.)
-                    self.ui_state.kits.edit_draft = Some(draft);
-                    self.toast(format!(
-                        "Save failed — your edits are back in the kit editor. \
-                         Re-sync to see {kit_label}'s actual device state."
-                    ));
+                    // Label AFTER applying: a rename's toast must show the
+                    // name the operation just wrote, not the old one.
+                    let kit_label = self.kit_label(draft.kit_index);
+                    match origin {
+                        SaveOrigin::Editor => {
+                            self.toast(format!("{kit_label} saved and verified"));
+                        }
+                        SaveOrigin::QuickRename => {
+                            let renamed = draft
+                                .edits
+                                .first()
+                                .map(|e| e.value.to_string())
+                                .unwrap_or_default();
+                            self.toast(format!("Renamed to {renamed} — verified"));
+                        }
+                    }
                 } else {
-                    // A newer draft exists; never silently overwrite it.
-                    self.toast(format!(
-                        "Save of {kit_label} failed; its edits were dropped in \
-                         favor of the draft you started since. Re-sync to see \
-                         the device's actual state."
-                    ));
+                    let kit_label = self.kit_label(draft.kit_index);
+                    match origin {
+                        // A failed quick-rename never opens the editor the
+                        // user didn't ask for — nothing changed locally.
+                        SaveOrigin::QuickRename => self.toast(format!(
+                            "Rename of {kit_label} failed — nothing was changed \
+                             locally. Re-sync to see the device's actual state."
+                        )),
+                        SaveOrigin::Editor if self.ui_state.kits.edit_draft.is_none() => {
+                            // The write did not complete — hand the edits back
+                            // to the editor so nothing the user typed is lost.
+                            // (The write may still have landed before
+                            // verification failed, so the dashboard can trail
+                            // the device.)
+                            self.ui_state.kits.edit_draft = Some(draft);
+                            self.toast(format!(
+                                "Save failed — your edits are back in the kit editor. \
+                                 Re-sync to see {kit_label}'s actual device state."
+                            ));
+                        }
+                        SaveOrigin::Editor => {
+                            // A newer draft exists; never silently overwrite it.
+                            self.toast(format!(
+                                "Save of {kit_label} failed; its edits were dropped in \
+                                 favor of the draft you started since. Re-sync to see \
+                                 the device's actual state."
+                            ));
+                        }
+                    }
                 }
             }
         }

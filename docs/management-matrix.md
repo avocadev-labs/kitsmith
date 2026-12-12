@@ -40,11 +40,11 @@ Status: ✅ built+hardware-verified · 🔶 built, needs hardware verification �
 | --- | --- | --- | --- |
 | List 128 project slots | FP 0x53 | ✅ | |
 | Download/backup project | FP 0x54–56 | ✅ | raw uncompressed layout parsed (kits, patterns, slot table) |
-| Upload/restore project | FP 0x57–59 | 🧭 | write side gated on WP0 write verification |
+| Upload/restore project | FP 0x57–59 | 🔶 | built: "Restore from backup" on empty slots (checksum-checked payload, empty-slot preflight, byte-compare verify); HW verify pending |
 | **Rename project** | FP | 🔶 | built in PR #8 (rename + verify); pending merge |
 | Copy project → slot | FP 0x5a–5c or down/up | 🔶 | copy_data built; pending HW verify |
-| Delete/clear project slot | FP 0x5c | 🧭 | destructive — plan + typed confirmation |
-| **Reorder projects** (slot swap) | FP | 🧭 | move/copy/clear ops exist in protocol; verify slot-referencing side effects (globals? none known) |
+| Delete/clear project slot | FP 0x5c | 🔶 | built: mandatory pre-clear backup (abort if it fails), typed slot-number confirm, attestation checkbox; HW verify pending |
+| **Reorder projects** (move/swap) | FP 0x5a/0x5d | 🔶 | built: backup-first + byte-compare verify; raw device swap is acceptable *only because* nothing readable references project slots (the standing "reference-rewriting" rule is satisfied vacuously — the sole referrer is the device's unreadable active-project pointer, guarded by user attestation); HW verify pending |
 | Cross-project compare | RAW | 🔶 | slot-table hashes enable shared-sample view |
 
 ## Kits & Sounds
@@ -55,10 +55,10 @@ Status: ✅ built+hardware-verified · 🔶 built, needs hardware verification �
 | Read kits of *backed-up* projects | RAW | ✅ | parsed from .arprj |
 | **Edit kit params** (levels, sounds, FX) | OS | 🔶 | kit editor v0 built (rename + track level + SMPL/AMP/FLTR via ops Plan, read-back-verified); FX pages + machine params next; HW write pending |
 | **Create kit from scratch → save to slot** | OS | 🧭 | the headline write; machine-per-track validity per `ar-sound-machines` skill |
-| **Rename kit / Sound** | OS | 🔶 | built into kit editor v0 (ASCII ≤15, validated + read-back-verified); HW write pending |
+| **Rename kit / Sound** | OS | 🔶 | built into kit editor v0 (ASCII ≤15, validated + read-back-verified) + quick-rename from the kit list / pad context menus (same Plan pipeline, no edit mode needed); HW write pending |
 | Copy kit across projects | RAW→OS | 🔶 | built in PR #8 (capture→switch→paste); slot remap in plan |
 | **Reorder kits** (slot moves) | OS | 🔬 | patterns reference kits by slot — reorder must rewrite pattern links |
-| Sound pool management (load/unload/rename) | OS | 🧭 | pool = 128 slots; sound locks reference pool indices |
+| Sound pool management (load/unload/rename) | OS | 🔶/🧭 | rename built (drift-guarded sound-object write + read-back verify, pool view context menu; HW verify pending incl. the obj_nr→pool-slot routing probe); load/unload still 🧭 |
 | +Drive Sound library (4096) | FP `.arsnd` / OS | 🔬 | which protocol wins for bulk library ops — research |
 | **Play a pad / audition a kit** | MIDI | 🧭 | notes 0–11 ch 1–12; audition sequence respects voice-pair chokes |
 | Live param control (mixer, tweaks) | MIDI CC/NRPN | 🧭 | working-state only; never presented as saved |
@@ -78,7 +78,7 @@ Status: ✅ built+hardware-verified · 🔶 built, needs hardware verification �
 | --- | --- | --- | --- |
 | Read patterns (trigs, locks, kit link) | OS/RAW | ✅ | |
 | Copy pattern across projects | OS | 🔶 | built in PR #8; pending HW verify |
-| Rename pattern | OS | 🧭 | |
+| Rename pattern | — | 🚫 | no name field in the pattern object (`ar_pattern_t` is fully offset-mapped with none; rytm-rs exposes none) — the device identifies patterns as bank+number (A01–H16) only. Earlier 🧭 was wrong |
 | Reorder patterns | OS | 🔬 | chains/songs reference pattern slots |
 | Songs | — | 🔬 | rytm-rs has no song support; libanalogrytm has the type — research |
 
