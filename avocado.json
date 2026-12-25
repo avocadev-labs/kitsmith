@@ -1,0 +1,17 @@
+{
+  "$schema": "https://raw.githubusercontent.com/avocadev-labs/AvocadoSync/main/docs/avocado.schema.json",
+  "id": "kitsmith",
+  "name": "kitsmith",
+  "type": "application",
+  "summary": "Dashboard for the Analog Rytm MKII: drag and drop samples and project entities between projects. No release build declared yet.",
+  "repository": "avocadev-labs/kitsmith",
+  "platforms": [
+    "macOS"
+  ],
+  "tags": [
+    "DRUM",
+    "HARDWARE COMPANION",
+    "UTILITIES"
+  ],
+  "components": []
+}
